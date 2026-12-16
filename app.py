@@ -40,7 +40,13 @@ def instalar_tema():
 st.set_page_config(page_title="CRM · Unique Botanique", page_icon="🕯️", layout="wide")
 if instalar_tema():
     st.info("Tema com as cores da Unique instalado. Feche o CRM (Ctrl+C no terminal) e abra de novo para ver as cores.")
-db.init_db()
+try:
+    db.init_db()
+except Exception as e:  # o Streamlit esconde a mensagem original; aqui mostramos a causa real
+    st.error(f"Não consegui preparar o banco de dados ({db.DB_PATH}): {e}")
+    st.caption("Causas comuns: pasta sem permissão de escrita (somente leitura), arquivo crm.db aberto em outro "
+               "programa ou arquivo crm.db corrompido. Faça uma cópia do crm.db antes de qualquer outra tentativa.")
+    st.stop()
 
 
 # ---------- utilidades ----------

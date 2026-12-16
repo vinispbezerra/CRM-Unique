@@ -69,7 +69,7 @@ def etapas_abertas_do(servico):
 
 # ---------- banco ----------
 def _conn():
-    c = sqlite3.connect(DB_PATH)
+    c = sqlite3.connect(DB_PATH, timeout=30)  # espera se outra aba estiver gravando
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
     return c
@@ -82,7 +82,11 @@ def init_db():
             existentes = {r["name"] for r in c.execute(f"PRAGMA table_info({tabela})")}
             for col, tipo in novas.items():
                 if col not in existentes:
-                    c.execute(f"ALTER TABLE {tabela} ADD COLUMN {col} {tipo}")
+                    try:
+                        c.execute(f"ALTER TABLE {tabela} ADD COLUMN {col} {tipo}")
+                    except sqlite3.OperationalError as e:
+                        if "duplicate column" not in str(e).lower():  # outra aba pode ter criado agora
+                            raise
         c.commit()
 
 
