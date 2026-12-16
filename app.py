@@ -226,6 +226,23 @@ def bloco_pedidos(ped, cliente_id=None, clientes=None, prefixo="p"):
                 st.rerun()
 
 
+def bloco_juntar(ped, prefixo):
+    """Para quando uma compra foi cadastrada em vários pedidos (ou nas duas planilhas)."""
+    if len(ped) < 2:
+        return
+    with st.expander("🔗 Juntar pedidos (a mesma compra aparece mais de uma vez)"):
+        rot = {r.id: f"#{r.id} · {txt(r.itens)[:60]} · {brl(r.valor)}" for r in ped.itertuples()}
+        escolhidos = st.multiselect("Pedidos que são a mesma compra", list(ped.id), format_func=lambda i: rot[i],
+                                    key=f"{prefixo}_juntar")
+        if st.button("Juntar em um só pedido", key=f"{prefixo}_juntar_btn"):
+            ok, msg = db.mesclar_pedidos(escolhidos)
+            (st.success if ok else st.error)(msg)
+            if ok:
+                st.rerun()
+        st.caption("Os itens são somados na descrição e os valores são somados. Para uma compra repetida, "
+                   "prefira excluir o pedido duplicado em **Editar pedido**.")
+
+
 # ---------- páginas ----------
 def pagina_painel():
     st.title("Painel")
@@ -281,6 +298,19 @@ def pagina_painel():
         st.dataframe(para_datas(prox.sort_values("data_evento"), ["data_evento"])[
             ["data_evento", "cliente", "tipo_trabalho", "local_evento", "etapa", "valor", "status_pagamento"]],
             hide_index=True, column_config=COL_PEDIDOS)
+
+    st.subheader(f"🎁 Brindes de fidelidade (a cada {db.PEDIDOS_PARA_BRINDE} pedidos)")
+    n = db.PEDIDOS_PARA_BRINDE
+    a, b = st.columns(2)
+    com_brinde = cli[cli.brindes_pendentes > 0]
+    quase = cli[(cli.brindes_pendentes == 0) & (cli.compras % n >= n - 2) & (cli.compras > 0)]
+    with a:
+        st.markdown(f"**Para entregar agora ({len(com_brinde)})**")
+        st.dataframe(com_brinde[["nome", "contato", "compras", "brindes_pendentes"]], hide_index=True)
+    with b:
+        st.markdown(f"**Quase lá: faltam 1 ou 2 pedidos ({len(quase)})**")
+        st.dataframe(quase.assign(faltam=n - quase.compras % n)[["nome", "contato", "compras", "faltam"]],
+                     hide_index=True)
 
     st.subheader("Pagamentos pendentes")
     pend = validos[(validos.status_pagamento == "Pendente")]
@@ -342,6 +372,19 @@ def perfil_cliente(cid, cli):
     m[2].metric("Ticket médio", brl(c["ticket_medio"]))
     m[3].metric("Última compra", s2d(c["ultima_compra"]).strftime("%d/%m/%Y") if s2d(c["ultima_compra"]) else "—")
     m[4].metric("Perfil", c["classe"])
+    n = db.PEDIDOS_PARA_BRINDE
+    if c["brindes_pendentes"] > 0:
+        st.success(f"🎁 {int(c['brindes_pendentes'])} brinde(s) de fidelidade para entregar "
+                   f"({int(c['compras'])} pedidos, a cada {n} ganha um brinde).")
+        if st.button("Registrar brinde entregue", key=f"brinde_{cid}"):
+            db.registrar_brinde(cid)
+            st.rerun()
+    else:
+        ciclo = int(c["compras"]) % n
+        st.progress(ciclo / n, text=f"Fidelidade: {ciclo}/{n} pedidos · faltam {n - ciclo} para o brinde 🎁")
+    if c["revisar"]:
+        st.warning("Este cliente tem pedidos da planilha antiga **e** da loja virtual: algum pode estar contado "
+                   "em dobro. Confira na aba Pedidos e use **Juntar pedidos** ou exclua o repetido.")
     link = whatsapp(c.get("contato"))
     if link:
         st.markdown(f"[Abrir conversa no WhatsApp]({link})")
@@ -364,6 +407,7 @@ def perfil_cliente(cid, cli):
         ped = db.query("SELECT p.*, c.nome AS cliente FROM pedidos p JOIN clientes c ON c.id=p.cliente_id "
                        "WHERE cliente_id=? ORDER BY COALESCE(p.data,'') DESC, p.id DESC", (cid,))
         bloco_pedidos(ped, cliente_id=cid, prefixo=f"cp{cid}")
+        bloco_juntar(ped, prefixo=f"cp{cid}")
     with t3:
         bloco_lembretes(db.query("SELECT * FROM lembretes WHERE cliente_id=? ORDER BY feito, data", (cid,)),
                         cliente_id=cid, prefixo=f"cl{cid}")
@@ -380,12 +424,15 @@ def pagina_clientes():
             else:
                 st.session_state["cliente_sel"] = db.salvar_cliente(novo)
                 st.rerun()
-    f = st.columns([3, 2, 2, 2])
+    f = st.columns([3, 2, 2, 2, 2])
     busca = f[0].text_input("Buscar", placeholder="nome, e-mail, telefone, cidade, observações...")
     classes = f[1].multiselect("Perfil", ["Lead", "Novo", "Recorrente", "Inativo"])
     origens = f[2].multiselect("Origem", sorted(cli.origem.dropna().unique()))
     serv = f[3].selectbox("Serviço", ["Todos"] + db.SERVICOS)
+    so_revisar = f[4].checkbox("Só para revisar ⚠", help="Clientes com pedidos na planilha antiga e na loja virtual")
     vis = cli
+    if so_revisar:
+        vis = vis[vis.revisar]
     if busca:
         base = vis[["nome", "email", "contato", "cidade", "observacoes", "indicado_por"]].fillna("").agg(" ".join, axis=1).str.lower()
         vis = vis[base.str.contains(busca.lower(), regex=False)]
@@ -396,8 +443,10 @@ def pagina_clientes():
     if serv != "Todos":
         vis = vis[vis.servicos.fillna("").str.contains(serv, regex=False)]
     st.caption(f"{len(vis)} de {len(cli)} clientes")
+    vis = vis.assign(revisar=vis.revisar.map({True: "⚠", False: ""}))
     st.dataframe(para_datas(vis, ["ultima_compra"])[["nome", "contato", "origem", "publico", "servicos", "compras",
-                                                     "total_gasto", "ticket_medio", "ultima_compra", "classe"]],
+                                                     "fidelidade", "total_gasto", "ticket_medio", "ultima_compra",
+                                                     "classe", "revisar"]],
                  hide_index=True, column_config=COL_CLIENTES)
     ids = list(vis.id)
     if st.session_state.get("cliente_sel") not in ids:

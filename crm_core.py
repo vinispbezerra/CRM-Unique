@@ -12,6 +12,7 @@ DB_PATH = Path(__file__).with_name("crm.db")
 
 ETAPAS = ["Contato", "Orçamento", "Negociação", "Produção", "Entrega", "Concluído", "Perdido"]
 ETAPAS_ABERTAS = ETAPAS[:5]
+PEDIDOS_PARA_BRINDE = 10  # a cada 10 pedidos o cliente ganha um brinde
 ETAPAS_FOTO = ["Contato", "Orçamento", "Negociação", "Contrato", "Evento", "Edição", "Entrega", "Concluído", "Perdido"]
 ETAPAS_FOTO_ABERTAS = ETAPAS_FOTO[:7]
 TIPOS_FOTO = ["Casamento", "Pré-wedding", "Ensaio", "Evento", "Corporativo", "Outro"]
@@ -27,7 +28,8 @@ CREATE TABLE IF NOT EXISTS clientes(
   nome TEXT NOT NULL, tipo TEXT DEFAULT 'Pessoa física', contato TEXT, email TEXT, cpf_cnpj TEXT,
   cidade TEXT, estado TEXT, cep TEXT, endereco TEXT, aniversario TEXT,
   origem TEXT, indicado_por TEXT, publico TEXT, servicos TEXT,
-  grupo_vip TEXT, feedback TEXT, avaliacao_google TEXT, observacoes TEXT, criado_em TEXT);
+  grupo_vip TEXT, feedback TEXT, avaliacao_google TEXT, observacoes TEXT, criado_em TEXT,
+  brindes_resgatados INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS pedidos(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   cliente_id INTEGER NOT NULL REFERENCES clientes(id) ON DELETE CASCADE,
@@ -47,8 +49,9 @@ CAMPOS_CLIENTE = ["nome", "tipo", "contato", "email", "cpf_cnpj", "cidade", "est
 CAMPOS_PEDIDO = ["cliente_id", "numero_loja", "data", "etapa", "servico", "itens", "valor", "desconto",
                  "brinde", "cupom", "forma_pagamento", "status_pagamento", "prazo_entrega", "canal",
                  "observacoes", "tipo_trabalho", "data_evento", "local_evento", "locomocao", "parcelamento"]
-NOVAS_COLUNAS_PEDIDO = {"tipo_trabalho": "TEXT", "data_evento": "TEXT", "local_evento": "TEXT",
-                        "locomocao": "REAL", "parcelamento": "TEXT"}
+NOVAS_COLUNAS = {"pedidos": {"tipo_trabalho": "TEXT", "data_evento": "TEXT", "local_evento": "TEXT",
+                             "locomocao": "REAL", "parcelamento": "TEXT"},
+                 "clientes": {"brindes_resgatados": "INTEGER DEFAULT 0"}}
 
 
 def servico_ef(servico):
@@ -75,10 +78,11 @@ def _conn():
 def init_db():
     with closing(_conn()) as c:
         c.executescript(SCHEMA)
-        existentes = {r["name"] for r in c.execute("PRAGMA table_info(pedidos)")}
-        for col, tipo in NOVAS_COLUNAS_PEDIDO.items():  # migra bancos criados antes do Foto & Filme
-            if col not in existentes:
-                c.execute(f"ALTER TABLE pedidos ADD COLUMN {col} {tipo}")
+        for tabela, novas in NOVAS_COLUNAS.items():  # migra bancos criados em versões anteriores
+            existentes = {r["name"] for r in c.execute(f"PRAGMA table_info({tabela})")}
+            for col, tipo in novas.items():
+                if col not in existentes:
+                    c.execute(f"ALTER TABLE {tabela} ADD COLUMN {col} {tipo}")
         c.commit()
 
 
@@ -148,16 +152,55 @@ def classificar(compras, ultima_compra, hoje=None):
 def resumo_clientes():
     df = query("""
         SELECT c.*, COALESCE(p.n,0) AS compras, COALESCE(p.total,0) AS total_gasto,
-               p.com_valor AS com_valor, p.ultima AS ultima_compra
+               p.com_valor AS com_valor, p.ultima AS ultima_compra,
+               COALESCE(p.n_planilha,0) AS n_planilha, COALESCE(p.n_loja,0) AS n_loja
         FROM clientes c LEFT JOIN (
             SELECT cliente_id, COUNT(*) n, SUM(COALESCE(valor,0)) total,
-                   COUNT(valor) com_valor, MAX(data) ultima
+                   COUNT(valor) com_valor, MAX(data) ultima,
+                   SUM(canal='Planilha') n_planilha, SUM(canal='Loja virtual') n_loja
             FROM pedidos WHERE etapa<>'Perdido' GROUP BY cliente_id) p ON p.cliente_id=c.id
         ORDER BY c.nome COLLATE NOCASE""")
     df["ticket_medio"] = (df["total_gasto"] / df["com_valor"]).where(df["com_valor"] > 0)
     df["classe"] = [classificar(int(n), u if isinstance(u, str) else None)
                     for n, u in zip(df["compras"], df["ultima_compra"])]
-    return df.drop(columns=["com_valor"])
+    n = PEDIDOS_PARA_BRINDE
+    df["brindes_resgatados"] = df["brindes_resgatados"].fillna(0).astype(int)
+    df["brindes_pendentes"] = (df["compras"] // n - df["brindes_resgatados"]).clip(lower=0).astype(int)
+    df["fidelidade"] = [("🎁 brinde disponível" if pend > 0 else f"{int(cp % n)}/{n}")
+                        for cp, pend in zip(df["compras"], df["brindes_pendentes"])]
+    df["revisar"] = (df["n_planilha"] > 0) & (df["n_loja"] > 0)  # pedido pode estar contado nas duas planilhas
+    return df.drop(columns=["com_valor", "n_planilha", "n_loja"])
+
+
+def registrar_brinde(cid):
+    execute("UPDATE clientes SET brindes_resgatados=COALESCE(brindes_resgatados,0)+1 WHERE id=?", (cid,))
+
+
+def mesclar_pedidos(ids):
+    """Junta vários pedidos do mesmo cliente em um só. Devolve (ok, mensagem)."""
+    ids = sorted({int(i) for i in ids})
+    if len(ids) < 2:
+        return False, "Escolha pelo menos 2 pedidos."
+    df = query(f"SELECT * FROM pedidos WHERE id IN ({','.join('?' * len(ids))}) ORDER BY id", ids)
+    if df.cliente_id.nunique() != 1:
+        return False, "Os pedidos precisam ser do mesmo cliente."
+    base = df[df.numero_loja.notna()].iloc[0] if df.numero_loja.notna().any() else df.iloc[0]
+    # guarda todos os números da loja no pedido final, para uma reimportação não recriar os juntados
+    numeros = sorted({n.strip() for t in df.numero_loja.dropna() for n in str(t).split(",") if n.strip()},
+                     key=lambda n: (len(n), n))
+    numero_final = ",".join(numeros) or None
+    itens = " + ".join(dict.fromkeys(str(t).strip() for t in df.itens.dropna() if str(t).strip()))
+    notas = " | ".join(dict.fromkeys(str(t).strip() for t in df.observacoes.dropna() if str(t).strip()))
+    datas = df.data.dropna()
+    for pid in ids:  # apaga antes: numero_loja é único e o número passa a morar no pedido final
+        if pid != int(base.id):
+            execute("DELETE FROM pedidos WHERE id=?", (pid,))
+    execute("UPDATE pedidos SET itens=?, valor=?, data=?, status_pagamento=?, observacoes=?, numero_loja=? WHERE id=?",
+            (itens or None, round(float(df.valor.sum()), 2) if df.valor.notna().any() else None,
+             datas.min() if len(datas) else None,
+             "Pago" if (df.status_pagamento == "Pago").all() else base.status_pagamento,
+             notas or None, numero_final, int(base.id)))
+    return True, f"{len(ids)} pedidos juntos em 1."
 
 
 def pedidos_completos():
@@ -281,11 +324,19 @@ def importar_planilha_clientes(conteudo: bytes):
         existentes = int(query("SELECT COUNT(*) n FROM pedidos WHERE cliente_id=? AND canal='Planilha'", (cid,)).n[0])
         if existentes:
             continue  # reimportação: não duplica o histórico
+        grupos = []  # [(número no texto, texto)]; células seguidas com o mesmo número = mesmo pedido
         for col in col_pedidos:
-            txt = _limpo(r.get(col))
-            if txt is None:
+            t = _limpo(r.get(col))
+            if t is None:
                 continue
-            txt = str(txt)
+            t = str(t)
+            m_num = re.match(r"^\s*(\d+)\s*:", t)
+            num = m_num.group(1) if m_num else None
+            if grupos and num is not None and grupos[-1][0] == num:
+                grupos[-1] = (num, grupos[-1][1] + "\n" + re.sub(r"^\s*\d+\s*:\s*", "", t))
+            else:
+                grupos.append((num, t))
+        for _, txt in grupos:
             itens = re.sub(r"^\s*\d+\s*:\s*", "", txt)
             valor = _valor_unico(itens)
             res["pedidos"] += 1
@@ -316,7 +367,7 @@ def importar_vendas_loja(conteudo: bytes):
 
     for numero, g in df.groupby("Número do Pedido", sort=False):
         numero = str(numero).strip()
-        if query("SELECT 1 FROM pedidos WHERE numero_loja=?", (numero,)).shape[0]:
+        if query("SELECT 1 FROM pedidos WHERE instr(',' || numero_loja || ',', ',' || ? || ',') > 0", (numero,)).shape[0]:
             res["pedidos_ja_existentes"] += 1
             continue
         topo = g[g["Nome do comprador"].notna()].iloc[0] if g["Nome do comprador"].notna().any() else g.iloc[0]
